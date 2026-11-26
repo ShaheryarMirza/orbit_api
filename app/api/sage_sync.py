@@ -25,18 +25,47 @@ def parse_sage_order_number(element: ET.Element) -> str | None:
             if val.lower() not in ("null", "none", "0"):
                 return val
 
-    # Check for Zynk duplicate detection message:
+    # Check for Zynk duplicate detection message ONLY when prevent-duplicates/reprocessing is indicated:
     # "Prevent duplicates is enabled and the Id 126 has already been specified on a sales order previously processed by this workflow. Please refer to sales order 129 in Sage 50 UK."
     for text_val in element.itertext():
         if text_val:
-            m = re.search(r"sales\s+order\s+(\d+)\s+in\s+Sage\s+50", text_val, re.IGNORECASE)
-            if m:
-                return m.group(1)
-            if "prevent reprocessing" in text_val.lower() or "prevent duplicates" in text_val.lower():
+            lower_txt = text_val.lower()
+            if (
+                "prevent reprocessing" in lower_txt
+                or "prevent duplicates" in lower_txt
+                or "already been specified" in lower_txt
+            ):
+                m = re.search(r"sales\s+order\s+(\d+)\s+in\s+Sage\s+50", text_val, re.IGNORECASE)
+                if m:
+                    return m.group(1)
                 m2 = re.search(r"sales\s+order\s+(\d+)", text_val, re.IGNORECASE)
                 if m2:
                     return m2.group(1)
     return None
+
+
+def assign_sage_order_number(db: Session, order: Order, sage_num: str) -> None:
+    """
+    Assigns sage_num to order and ensures no other portal order retains a stale
+    duplicate of the same Sage 50 Sales Order Number.
+    """
+    conflicting_orders = (
+        db.query(Order)
+        .filter(Order.id != order.id, Order.sage_order_number == sage_num)
+        .all()
+    )
+    for conflict in conflicting_orders:
+        conflict.sage_order_number = None
+        conflict.sage_sync_status = OrderSageSyncStatus.FAILED.value
+        conflict.sync_notes = (
+            f"Sage Ref {sage_num} was assigned by Sage 50 to {order.order_number}. "
+            f"This order was missing/reverted in Sage 50 (e.g., deleted or RDA conflict); "
+            f"verify in Sage 50 before retrying."
+        )
+
+    order.sage_sync_status = OrderSageSyncStatus.SYNCED.value
+    order.sage_order_number = sage_num
+    order.sync_notes = None
 
 def parse_sage_error_message(element: ET.Element) -> str:
     """
@@ -239,9 +268,7 @@ async def update_sage_order_statuses(
             sage_num = parse_sage_order_number(sales_order)
             
             if sage_num:
-                order.sage_sync_status = OrderSageSyncStatus.SYNCED.value
-                order.sage_order_number = sage_num
-                order.sync_notes = None
+                assign_sage_order_number(db, order, sage_num)
             else:
                 # Sage 50 did not assign a Sales Order Number; record actual error
                 err_text = parse_sage_error_message(sales_order)
@@ -295,14 +322,9 @@ async def record_sage_order_failures(
 
         # Check if the XML contains a valid Sage Order Number or Prevent Reprocessing reference
         sage_num = parse_sage_order_number(item)
-        status_node = item.find("Status")
-        is_success_status = status_node is not None and status_node.text and status_node.text.lower() in ("success", "synced", "ok")
 
-        if sage_num or is_success_status:
-            order.sage_sync_status = OrderSageSyncStatus.SYNCED.value
-            if sage_num:
-                order.sage_order_number = sage_num
-            order.sync_notes = None
+        if sage_num:
+            assign_sage_order_number(db, order, sage_num)
             continue
 
         # Extract meaningful failure explanation
